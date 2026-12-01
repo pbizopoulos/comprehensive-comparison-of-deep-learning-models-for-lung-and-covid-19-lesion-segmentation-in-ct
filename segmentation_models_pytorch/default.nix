@@ -1,14 +1,7 @@
 { pkgs }:
 pkgs.python3.pkgs.buildPythonPackage rec {
   dependencies = with pkgs.python3.pkgs; [
-    huggingface-hub
-    numpy
-    pillow
-    safetensors
     timm
-    torch
-    torchvision
-    tqdm
   ];
   format = "wheel";
   meta.description = "Image segmentation models with pretrained encoders for PyTorch";
