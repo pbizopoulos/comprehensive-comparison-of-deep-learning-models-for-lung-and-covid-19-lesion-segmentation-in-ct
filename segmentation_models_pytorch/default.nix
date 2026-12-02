@@ -1,17 +1,18 @@
-{ pkgs }:
-pkgs.python3.pkgs.buildPythonPackage rec {
+{ pkgs, pname }:
+pkgs.python3Packages.buildPythonPackage (finalAttrs: {
+  inherit pname;
   dependencies = with pkgs.python3.pkgs; [
     timm
   ];
   format = "wheel";
   meta.description = "Image segmentation models with pretrained encoders for PyTorch";
-  pname = builtins.baseNameOf ./.;
-  pythonImportsCheck = [ pname ];
+  pythonImportsCheck = [ finalAttrs.pname ];
   src = pkgs.fetchPypi {
-    inherit pname version format;
+    inherit (finalAttrs) pname version;
     dist = "py3";
+    format = "wheel";
     hash = "sha256-xGFiIhtavjvClrIi++qKqA0LVucTD33e9lT3B4BFNOI=";
     python = "py3";
   };
   version = "0.6.0";
-}
+})

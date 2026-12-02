@@ -9,7 +9,7 @@ import math
 import shutil
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 from zipfile import ZipFile
 
 import gdown
@@ -18,21 +18,25 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import torch
-from fvcore.nn import FlopCountAnalysis  # type: ignore[import-untyped]
+from fvcore.nn import FlopCountAnalysis
 from matplotlib import gridspec
 from matplotlib import pyplot as plt
 from matplotlib.ticker import MaxNLocator
+from PIL import Image
 from scipy.stats import gaussian_kde
 from skimage.measure import marching_cubes
 from torch import nn, optim
 from torch.utils.data import DataLoader, Dataset
-from torchvision.transforms import functional as tf  # type: ignore[import-untyped]
+from torchvision.transforms import functional as tf
 
-from segmentation_models_pytorch import FPN, Linknet, PSPNet, Unet, metrics  # type: ignore[import-untyped]
+from segmentation_models_pytorch import FPN, Linknet, PSPNet, Unet, metrics
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    type _PILAffine = Callable[
+        [Image.Image, float, list[int], float, list[float]], Image.Image
+    ]
     type _MarchingCubesResult = tuple[
         npt.NDArray[np.float32],
         npt.NDArray[np.int32],
@@ -60,6 +64,7 @@ class _SegmentationSlices(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor
     def __len__(self) -> int:
         return int(self.images.shape[-1])
 
+    @override
     def __getitem__(
         self, index: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -71,24 +76,35 @@ class _SegmentationSlices(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor
         image_pil = tf.to_pil_image(image.astype("float32"))
         mask_lesion_pil = tf.to_pil_image(mask_lesion.astype("uint8"))
         mask_lung_pil = tf.to_pil_image(mask_lung.astype("uint8"))
-        image_pil = tf.resize(image_pil, [self.image_size, self.image_size])
-        mask_lesion_pil = tf.resize(mask_lesion_pil, [self.image_size, self.image_size])
-        mask_lung_pil = tf.resize(mask_lung_pil, [self.image_size, self.image_size])
+        resize = cast("Callable[[Image.Image, list[int]], Image.Image]", tf.resize)
+        image_pil = resize(image_pil, [self.image_size, self.image_size])
+        mask_lesion_pil = resize(mask_lesion_pil, [self.image_size, self.image_size])
+        mask_lung_pil = resize(mask_lung_pil, [self.image_size, self.image_size])
         if self.use_transforms:
             flip_threshold = 0.5
             if self.rng.random() > flip_threshold:
-                image_pil = tf.hflip(image_pil)
-                mask_lesion_pil = tf.hflip(mask_lesion_pil)
-                mask_lung_pil = tf.hflip(mask_lung_pil)
+                image_pil = image_pil.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                mask_lesion_pil = mask_lesion_pil.transpose(
+                    Image.Transpose.FLIP_LEFT_RIGHT
+                )
+                mask_lung_pil = mask_lung_pil.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
             if self.rng.random() > flip_threshold:
-                image_pil = tf.vflip(image_pil)
-                mask_lesion_pil = tf.vflip(mask_lesion_pil)
-                mask_lung_pil = tf.vflip(mask_lung_pil)
+                image_pil = image_pil.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+                mask_lesion_pil = mask_lesion_pil.transpose(
+                    Image.Transpose.FLIP_TOP_BOTTOM
+                )
+                mask_lung_pil = mask_lung_pil.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
             scale = self.rng.random() + 0.5
             rotation = 360 * self.rng.random() - 180
-            image_pil = tf.affine(image_pil, rotation, [0, 0], scale, 0)
-            mask_lesion_pil = tf.affine(mask_lesion_pil, rotation, [0, 0], scale, 0)
-            mask_lung_pil = tf.affine(mask_lung_pil, rotation, [0, 0], scale, 0)
+            affine = cast(
+                "_PILAffine",
+                tf.affine,
+            )
+            image_pil = affine(image_pil, rotation, [0, 0], scale, [0.0, 0.0])
+            mask_lesion_pil = affine(
+                mask_lesion_pil, rotation, [0, 0], scale, [0.0, 0.0]
+            )
+            mask_lung_pil = affine(mask_lung_pil, rotation, [0, 0], scale, [0.0, 0.0])
         return (
             tf.to_tensor(image_pil),
             tf.to_tensor(mask_lung_pil).bool(),
@@ -212,7 +228,12 @@ def _calculate_metrics(
     mask: torch.Tensor,
     prediction: torch.Tensor,
 ) -> tuple[float, float, float]:
-    tp, fp, fn, tn = metrics.get_stats(prediction, mask, mode="binary", threshold=0.5)
+    tp, fp, fn, tn = metrics.get_stats(
+        cast("torch.FloatTensor", prediction),
+        cast("torch.LongTensor", mask),
+        mode="binary",
+        threshold=0.5,
+    )
     f1_score = metrics.f1_score(tp, fp, fn, tn, reduction="micro")
     sensitivity = metrics.sensitivity(tp, fp, fn, tn)
     specificity = metrics.specificity(tp, fp, fn, tn)
@@ -619,6 +640,7 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
             len(encoders_weights),
         ),
     )
+    num_slices_test = 0
     for experiment_name_index, experiment_name in enumerate(experiment_names):
         for architecture_index, (architecture, architecture_name) in enumerate(
             zip(architectures, architecture_names, strict=True),
@@ -670,7 +692,7 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                                 masks = mask_lungs
                             elif experiment_name == experiment_names[1]:
                                 masks = mask_lesions
-                            elif experiment_name == experiment_names[2]:
+                            else:
                                 batch_images.mul_(mask_lungs)
                                 masks = mask_lesions
                             images = batch_images.to(device)
@@ -738,7 +760,7 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                                     masks = mask_lungs
                                 elif experiment_name == experiment_names[1]:
                                     masks = mask_lesions
-                                elif experiment_name == experiment_names[2]:
+                                else:
                                     batch_images.mul_(mask_lungs)
                                     masks = mask_lesions
                                 images = batch_images.to(device)
@@ -796,7 +818,7 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                                     masks = mask_lungs
                                 elif experiment_name == experiment_names[1]:
                                     masks = mask_lesions
-                                elif experiment_name == experiment_names[2]:
+                                else:
                                     batch_images.mul_(mask_lungs)
                                     masks = mask_lesions
                                 images = batch_images.to(device)
@@ -837,7 +859,7 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                                     masks = mask_lungs
                                 elif experiment_name == experiment_names[1]:
                                     masks = mask_lesions
-                                elif experiment_name == experiment_names[2]:
+                                else:
                                     images *= mask_lungs
                                     masks = mask_lesions
                                 predictions = model(images.unsqueeze(0).to(device))
@@ -868,7 +890,7 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                                         masks = mask_lungs
                                     elif experiment_name == experiment_names[1]:
                                         masks = mask_lesions
-                                    elif experiment_name == experiment_names[2]:
+                                    else:
                                         images *= mask_lungs
                                         masks = mask_lesions
                                     volume_mask_array[:, :, slice_volume_index] = masks[
@@ -932,21 +954,25 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
         )
     _save_figure_loss(
         architecture_names,
-        experiment_name,
+        experiment_names[2],
         loss_train_array[2] - loss_train_array[1],
         "Train diff",
         [-0.4, 0.4],
     )
     _save_figure_loss(
         architecture_names,
-        experiment_name,
+        experiment_names[2],
         loss_validation_array[2] - loss_validation_array[1],
         "Validation diff",
         [-0.4, 0.4],
     )
+    if num_slices_test == 0:
+        msg = "No test slices were evaluated"
+        raise ValueError(msg)
     metrics_array = 100 * np.nan_to_num(metrics_array) / num_slices_test
     num_parameters_array = num_parameters_array / 10**6
-    for experiment_name, metrics_ in zip(experiment_names, metrics_array, strict=True):
+    for index, experiment_name in enumerate(experiment_names):
+        metrics_ = metrics_array[index, ...]
         _save_figure_architecture_box(
             architecture_names,
             metrics_[..., -1],
