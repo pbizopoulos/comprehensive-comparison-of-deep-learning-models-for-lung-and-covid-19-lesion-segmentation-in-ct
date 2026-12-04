@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -43,10 +44,16 @@ if TYPE_CHECKING:
         npt.NDArray[np.float32],
         npt.NDArray[np.float32],
     ]
-RUNTIME_DIR = Path.home() / (
-    "github.com/pbizopoulos/comprehensive-comparison-of-deep-lear"
-    "ning-models-for-lung-and-covid-19-lesion-segmentation-in-ct/"
-    "generate_paper/tmp"
+RUNTIME_DIR = Path(
+    os.environ.get(
+        "FLAKE_ARTIFACT_DIR",
+        Path.home()
+        / (
+            "github.com/pbizopoulos/comprehensive-comparison-of-deep-lear"
+            "ning-models-for-lung-and-covid-19-lesion-segmentation-in-ct/"
+            "generate_paper/tmp"
+        ),
+    )
 )
 _RESOURCE_PATH = Path(__file__).resolve().parent
 
