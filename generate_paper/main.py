@@ -68,9 +68,6 @@ class _SegmentationSlices(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor
         self.use_transforms = use_transforms
         self.image_size = 64 if smoke else 512
 
-    def __len__(self) -> int:
-        return int(self.images.shape[-1])
-
     @override
     def __getitem__(
         self, index: int
@@ -117,6 +114,9 @@ class _SegmentationSlices(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor
             tf.to_tensor(mask_lung_pil).bool(),
             tf.to_tensor(mask_lesion_pil).bool(),
         )
+
+    def __len__(self) -> int:
+        return int(self.images.shape[-1])
 
 
 class _TrainingSlices(_SegmentationSlices):
