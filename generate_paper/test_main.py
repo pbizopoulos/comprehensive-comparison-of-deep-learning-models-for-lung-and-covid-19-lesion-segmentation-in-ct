@@ -20,7 +20,7 @@ _EXPECTED_MS_PDF_SHA256 = (
 )
 
 
-def test_manuscript_pdf_must_match_the_expected_sha256_digest(
+def test_manuscript_pdf_should_match_the_expected_sha256_digest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -42,7 +42,7 @@ def test_manuscript_pdf_must_match_the_expected_sha256_digest(
         raise AssertionError(message)
 
 
-def test_soft_dice_must_pool_an_empty_and_a_nonempty_mask_in_one_batch() -> None:
+def test_soft_dice_should_pool_an_empty_and_a_nonempty_mask_in_one_batch() -> None:
     """Keep the smoothing and the gradient for predictions on background pixels."""
     prediction = torch.tensor([[0.75, 0.25], [0.5, 0.5]], requires_grad=True)
     target = torch.tensor([[True, False], [False, False]])
