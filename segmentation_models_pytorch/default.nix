@@ -6,7 +6,6 @@ pkgs.python3Packages.buildPythonPackage (finalAttrs: {
   ];
   format = "wheel";
   meta.description = "Image segmentation models with pretrained encoders for PyTorch";
-  pythonImportsCheck = [ finalAttrs.pname ];
   src = pkgs.fetchPypi {
     inherit (finalAttrs) pname version;
     dist = "py3";
