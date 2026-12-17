@@ -5,7 +5,10 @@ pkgs.python3Packages.buildPythonPackage (finalAttrs: {
     timm
   ];
   format = "wheel";
-  meta.description = "Image segmentation models with pretrained encoders for PyTorch";
+  meta = {
+    description = "Image segmentation models with pretrained encoders for PyTorch";
+    homepage = "https://smp.readthedocs.io/en/latest/";
+  };
   src = pkgs.fetchPypi {
     inherit (finalAttrs) pname version;
     dist = "py3";
