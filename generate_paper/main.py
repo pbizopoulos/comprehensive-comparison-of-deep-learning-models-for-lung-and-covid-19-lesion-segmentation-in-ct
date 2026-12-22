@@ -7,8 +7,6 @@ from __future__ import annotations
 import itertools
 import math
 import os
-import shutil
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, cast, override
 from zipfile import ZipFile
@@ -20,6 +18,7 @@ import numpy.typing as npt
 import pandas as pd
 import torch
 from fvcore.nn import FlopCountAnalysis
+from manuscript import compile_pdf
 from matplotlib import gridspec
 from matplotlib import pyplot as plt
 from matplotlib.ticker import MaxNLocator
@@ -528,21 +527,6 @@ def _save_figure_weights(
         / f"{experiment_name}-{architecture_name}-{encoder_weights}-weights.png",
     )
     plt.close()
-
-
-def _compile_manuscript() -> None:
-    """Copy and compile the manuscript after generating its artifacts."""
-    for filename in ("ms.tex", "ms.bib"):
-        shutil.copy2(_RESOURCE_PATH / filename, RUNTIME_DIR / filename)
-    latexmk = shutil.which("latexmk")
-    if latexmk is None:
-        message = "latexmk is required to compile the manuscript"
-        raise RuntimeError(message)
-    subprocess.run(  # noqa: S603
-        [latexmk, "-pdf", "ms.tex"],
-        cwd=RUNTIME_DIR,
-        check=True,
-    )
 
 
 def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
@@ -1152,7 +1136,7 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
     )
     keys_values_df = pd.DataFrame({"key": keys, "value": values})
     keys_values_df.to_csv(RUNTIME_DIR / "keys-values.csv")
-    _compile_manuscript()
+    compile_pdf(_RESOURCE_PATH, RUNTIME_DIR)
 
 
 if __name__ == "__main__":
