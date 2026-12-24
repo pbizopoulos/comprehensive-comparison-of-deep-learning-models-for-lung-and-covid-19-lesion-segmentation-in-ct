@@ -1,27 +1,27 @@
-{ inputs, pkgs, ... }:
-let
-  python = pkgs.python3;
-in
-inputs.flake-conventions.lib.mkPythonPackage {
-  inherit pkgs;
-  executable = true;
+{
+  conventions,
+  packages,
+  pythonPackages,
+  ...
+}:
+{
+  builder = "python";
+  dependencies = [
+    conventions.manuscript
+    (pythonPackages.nibabel.overridePythonAttrs { doCheck = false; })
+    packages.segmentation_models_pytorch
+    pythonPackages.fvcore
+    pythonPackages.gdown
+    pythonPackages.matplotlib
+    pythonPackages.pandas
+    pythonPackages.scikit-image
+  ];
   meta = {
     description = "Comprehensive Comparison of Deep Learning Models for Lung and COVID-19 Lesion Segmentation in CT";
     homepage = "https://arxiv.org/abs/2009.06412";
   };
-  nativeCheckInputs = [
-    python.pkgs.pandas-stubs
-    python.pkgs.scipy-stubs
+  testInputs = [
+    pythonPackages.pandas-stubs
+    pythonPackages.scipy-stubs
   ];
-  propagatedBuildInputs = [
-    inputs.flake-conventions.packages.${pkgs.stdenv.hostPlatform.system}.manuscript
-    (python.pkgs.nibabel.overridePythonAttrs { doCheck = false; })
-    inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.segmentation_models_pytorch
-    python.pkgs.fvcore
-    python.pkgs.gdown
-    python.pkgs.matplotlib
-    python.pkgs.pandas
-    python.pkgs.scikit-image
-  ];
-  src = ./.;
 }
