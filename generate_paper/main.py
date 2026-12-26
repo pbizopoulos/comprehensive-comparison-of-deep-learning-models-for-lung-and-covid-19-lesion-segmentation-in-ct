@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-import itertools
 import math
 import os
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast, override
 from zipfile import ZipFile
@@ -217,6 +217,20 @@ class _TestVolumeSlices(_SegmentationSlices):
                 nib.load(mask_lungs_file_paths[index_volume]),
             )
             self.mask_lungs = cast("npt.NDArray[np.float64]", mask_lungs.get_fdata())
+
+
+def _experiment_inputs(
+    experiment: str,
+    images: torch.Tensor,
+    lungs: torch.Tensor,
+    lesions: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the same input mask and target selection to batches and single slices."""
+    if experiment == "lung-segmentation":
+        return images, lungs
+    if experiment == "lesion-segmentation-b":
+        images = images * lungs
+    return images, lesions
 
 
 def soft_dice_loss(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -542,7 +556,6 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
         range_train = range(1)
         range_validation = range(2, 4)
         step_size = 10
-        architectures = [Unet, Linknet, FPN, PSPNet]
     else:
         encoder_names = [
             "vgg11",
@@ -576,12 +589,12 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
         range_train = range(80)
         range_validation = range(80, 100)
         step_size = 1
-        architectures = [Unet, Linknet, FPN, PSPNet]
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     torch.manual_seed(0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     batch_size = 2
+    architectures = [Unet, Linknet, FPN, PSPNet]
     architecture_names = [architecture.__name__ for architecture in architectures]
     experiments = [
         "Lung segmentation",
@@ -599,38 +612,21 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
     )
     dataloader_validation = DataLoader(dataset_validation, batch_size=batch_size)
     metric_names = ["Sens", "Spec", "Dice"]
-    metrics_array: npt.NDArray[np.float64] = np.zeros(
-        (
-            len(experiments),
-            len(architectures),
-            len(encoder_names),
-            len(encoders_weights),
-            len(metric_names),
-        ),
+    run_shape = (
+        len(experiments),
+        len(architectures),
+        len(encoder_names),
+        len(encoders_weights),
     )
+    metrics_array: npt.NDArray[np.float64] = np.zeros((*run_shape, len(metric_names)))
     num_parameters_array = np.zeros((len(architectures), len(encoder_names)))
     hist_bins = 100
     hist_range = (-0.5, 0.5)
     hist_images_array = np.zeros((len(experiments), hist_bins))
     hist_masks_array = np.zeros_like(hist_images_array)
-    loss_train_array = np.zeros(
-        (
-            len(experiments),
-            len(architectures),
-            len(encoder_names),
-            len(encoders_weights),
-            num_epochs,
-        ),
-    )
+    loss_train_array = np.zeros((*run_shape, num_epochs))
     loss_validation_array = np.zeros_like(loss_train_array)
-    flops_array = np.zeros(
-        (
-            len(experiments),
-            len(architectures),
-            len(encoder_names),
-            len(encoders_weights),
-        ),
-    )
+    flops_array = np.zeros(run_shape)
     num_slices_test = 0
     for experiment_name_index, experiment_name in enumerate(experiment_names):
         for architecture_index, (architecture, architecture_name) in enumerate(
@@ -640,20 +636,20 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                 for encoder_weights_index, encoder_weights in enumerate(
                     encoders_weights,
                 ):
-                    if smoke and encoder_weights == "imagenet":
-                        model = architecture(
-                            encoder_name,
-                            encoder_weights=None,
-                            activation="sigmoid",
-                            in_channels=1,
-                        ).to(device)
-                    else:
-                        model = architecture(
-                            encoder_name,
-                            encoder_weights=encoder_weights,
-                            activation="sigmoid",
-                            in_channels=1,
-                        ).to(device)
+                    run = (
+                        experiment_name_index,
+                        architecture_index,
+                        encoder_name_index,
+                        encoder_weights_index,
+                    )
+                    build_model = partial(
+                        architecture,
+                        encoder_name,
+                        encoder_weights=None if smoke else encoder_weights,
+                        activation="sigmoid",
+                        in_channels=1,
+                    )
+                    model = build_model().to(device)
                     num_parameters_array[architecture_index, encoder_name_index] = sum(
                         parameter.numel()
                         for parameter in model.parameters()
@@ -661,32 +657,18 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                     )
                     optimizer = optim.Adam(model.parameters())
                     loss_validation_best = float("inf")
-                    model_file_path = RUNTIME_DIR / (
-                        "{experiment_name}-{architecture_name}-"
-                        "{encoder_name}-{encoder_weights}.pt"
-                    )
+                    model_file_path = RUNTIME_DIR / "best-model.pt"
                     flops = FlopCountAnalysis(
                         model,
                         dataloader_train.dataset[0][0].unsqueeze(0).to(device),
                     )
-                    flops_array[
-                        experiment_name_index,
-                        architecture_index,
-                        encoder_name_index,
-                        encoder_weights_index,
-                    ] = flops.total()
+                    flops_array[run] = flops.total()
                     for epoch_index in range(num_epochs):
                         loss_train_sum = 0.0
                         model.train()
-                        for batch_images, mask_lungs, mask_lesions in dataloader_train:
-                            if experiment_name == experiment_names[0]:
-                                masks = mask_lungs
-                            elif experiment_name == experiment_names[1]:
-                                masks = mask_lesions
-                            else:
-                                batch_images.mul_(mask_lungs)
-                                masks = mask_lesions
-                            images = batch_images.to(device)
+                        for batch in dataloader_train:
+                            images, masks = _experiment_inputs(experiment_name, *batch)
+                            images = images.to(device)
                             masks = masks.to(device)
                             predictions = model(images)
                             if (
@@ -732,29 +714,15 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                             torch.autograd.backward(loss)
                             optimizer.step()
                         loss_train = loss_train_sum / len(dataloader_train)
-                        loss_train_array[
-                            experiment_name_index,
-                            architecture_index,
-                            encoder_name_index,
-                            encoder_weights_index,
-                            epoch_index,
-                        ] = loss_train
+                        loss_train_array[*run, epoch_index] = loss_train
                         loss_validation_sum = 0.0
                         model.eval()
                         with torch.no_grad():
-                            for (
-                                batch_images,
-                                mask_lungs,
-                                mask_lesions,
-                            ) in dataloader_validation:
-                                if experiment_name == experiment_names[0]:
-                                    masks = mask_lungs
-                                elif experiment_name == experiment_names[1]:
-                                    masks = mask_lesions
-                                else:
-                                    batch_images.mul_(mask_lungs)
-                                    masks = mask_lesions
-                                images = batch_images.to(device)
+                            for batch in dataloader_validation:
+                                images, masks = _experiment_inputs(
+                                    experiment_name, *batch
+                                )
+                                images = images.to(device)
                                 masks = masks.to(device)
                                 predictions = model(images)
                                 loss = soft_dice_loss(predictions, masks)
@@ -762,30 +730,11 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                             loss_validation = loss_validation_sum / len(
                                 dataloader_validation,
                             )
-                            loss_validation_array[
-                                experiment_name_index,
-                                architecture_index,
-                                encoder_name_index,
-                                encoder_weights_index,
-                                epoch_index,
-                            ] = loss_validation
+                            loss_validation_array[*run, epoch_index] = loss_validation
                             if loss_validation < loss_validation_best:
                                 loss_validation_best = loss_validation
                                 torch.save(model.state_dict(), model_file_path)
-                    if smoke and encoder_weights == "imagenet":
-                        model = architecture(
-                            encoder_name,
-                            encoder_weights=None,
-                            activation="sigmoid",
-                            in_channels=1,
-                        ).to(device)
-                    else:
-                        model = architecture(
-                            encoder_name,
-                            encoder_weights=encoder_weights,
-                            activation="sigmoid",
-                            in_channels=1,
-                        ).to(device)
+                    model = build_model().to(device)
                     model.load_state_dict(
                         torch.load(model_file_path, weights_only=True),
                     )
@@ -800,19 +749,11 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                         num_slices_test += len(dataloader_test)
                         model.eval()
                         with torch.no_grad():
-                            for (
-                                batch_images,
-                                mask_lungs,
-                                mask_lesions,
-                            ) in dataloader_test:
-                                if experiment_name == experiment_names[0]:
-                                    masks = mask_lungs
-                                elif experiment_name == experiment_names[1]:
-                                    masks = mask_lesions
-                                else:
-                                    batch_images.mul_(mask_lungs)
-                                    masks = mask_lesions
-                                images = batch_images.to(device)
+                            for batch in dataloader_test:
+                                images, masks = _experiment_inputs(
+                                    experiment_name, *batch
+                                )
+                                images = images.to(device)
                                 masks = masks.to(device)
                                 predictions = model(images)
                                 if (
@@ -835,24 +776,11 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                                         )[0]
                                     )
                                 metrics_values = _calculate_metrics(masks, predictions)
-                                metrics_array[
-                                    experiment_name_index,
-                                    architecture_index,
-                                    encoder_name_index,
-                                    encoder_weights_index,
-                                ] += metrics_values
+                                metrics_array[run] += metrics_values
                             if index_test_volume == 0:
-                                index_test = 12
-                                images = dataset_test[index_test][0]
-                                mask_lungs = dataset_test[index_test][1]
-                                mask_lesions = dataset_test[index_test][2]
-                                if experiment_name == experiment_names[0]:
-                                    masks = mask_lungs
-                                elif experiment_name == experiment_names[1]:
-                                    masks = mask_lesions
-                                else:
-                                    images *= mask_lungs
-                                    masks = mask_lesions
+                                images, masks = _experiment_inputs(
+                                    experiment_name, *dataset_test[12]
+                                )
                                 predictions = model(images.unsqueeze(0).to(device))
                                 encoder_label = encoder_name.replace("_", "")
                                 _save_figure_image_masked(
@@ -874,16 +802,10 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
                                     (*image_shape, len(dataset_test)),
                                 )
                                 for slice_volume_index in range(len(dataset_test)):
-                                    images, mask_lungs, mask_lesions = dataset_test[
-                                        slice_volume_index
-                                    ]
-                                    if experiment_name == experiment_names[0]:
-                                        masks = mask_lungs
-                                    elif experiment_name == experiment_names[1]:
-                                        masks = mask_lesions
-                                    else:
-                                        images *= mask_lungs
-                                        masks = mask_lesions
+                                    images, masks = _experiment_inputs(
+                                        experiment_name,
+                                        *dataset_test[slice_volume_index],
+                                    )
                                     volume_mask_array[:, :, slice_volume_index] = masks[
                                         0
                                     ].float()
@@ -1034,107 +956,32 @@ def main(*, smoke: bool = False) -> None:  # noqa: C901,PLR0912,PLR0915
     )
     metrics_df.index.names = ["Architecture", "Encoder"]
     metrics_df = metrics_df.round(1)
-    maxs_per_column = metrics_df.max(axis=0)
-    maxs_per_column_index = metrics_df.idxmax(axis=0).to_numpy()
     styler = metrics_df.style
     styler.format(precision=1)
     styler.highlight_max(props="bfseries: ;")
     styler.highlight_min(props="bfseries: ;")
     styler.to_latex(RUNTIME_DIR / "metrics.tex", hrules=True, multicol_align="c")
-    keys = (
-        ["epochs-num", "batch-size", "test-slices-num", "encoder-best", "encoder-worst"]
-        + [
-            f"{experiment_name}-{encoder_weights}-mean"
-            for experiment_name, encoder_weights in itertools.product(
-                experiment_names,
-                encoders_weights,
-            )
-        ]
-        + [
-            f"{experiment_name}-{encoder_weights}-max"
-            for experiment_name, encoder_weights in itertools.product(
-                experiment_names,
-                encoders_weights,
-            )
-        ]
-        + [
-            f"{encoder_weights}-{stat}"
-            for encoder_weights, stat in itertools.product(encoders_weights, ["mean"])
-        ]
-        + [
-            f"{experiment_name}-architecture-{encoder_weights}-index-max"
-            for experiment_name, encoder_weights in itertools.product(
-                experiment_names,
-                encoders_weights,
-            )
-        ]
-        + [
-            f"{experiment_name}-encoder-{encoder_weights}-index-max"
-            for experiment_name, encoder_weights in itertools.product(
-                experiment_names,
-                encoders_weights,
-            )
-        ]
-        + [
-            f"{experiment}-{architecture}-{weights}-mean"
-            for experiment, architecture, weights in itertools.product(
-                experiment_names,
-                architecture_names,
-                encoders_weights,
-            )
-        ]
-    )
-    values = (
-        [
-            str(int(num_epochs)),
-            str(int(batch_size)),
-            str(int(num_slices_test)),
-            encoder_names[encoder_mean.argmax()].replace("_", ""),
-            encoder_names[encoder_mean.argmin()].replace("_", ""),
-        ]
-        + [
-            metrics_df.loc[
-                ("Global", "Mean"), (str(encoder_weights), experiment, "Dice")
-            ]
-            for experiment, encoder_weights in itertools.product(
-                experiments,
-                encoders_weights,
-            )
-        ]
-        + [
-            maxs_per_column.iloc[2],
-            maxs_per_column.iloc[11],
-            maxs_per_column.iloc[5],
-            maxs_per_column.iloc[14],
-            maxs_per_column.iloc[8],
-            maxs_per_column.iloc[17],
-            encoder_weights_mean[0],
-            encoder_weights_mean[1],
-            maxs_per_column_index[2][0],
-            maxs_per_column_index[2][1],
-            maxs_per_column_index[11][0],
-            maxs_per_column_index[11][1],
-            maxs_per_column_index[5][0],
-            maxs_per_column_index[5][1],
-            maxs_per_column_index[14][0],
-            maxs_per_column_index[14][1],
-            maxs_per_column_index[8][0],
-            maxs_per_column_index[8][1],
-            maxs_per_column_index[17][0],
-            maxs_per_column_index[17][1],
-        ]
-        + [
-            metrics_df.loc[
-                (architecture_name, "Mean"), (str(encoder_weights), experiment, "Dice")
-            ]
-            for experiment, architecture_name, encoder_weights in itertools.product(
-                experiments,
-                architecture_names,
-                encoders_weights,
-            )
-        ]
-    )
-    keys_values_df = pd.DataFrame({"key": keys, "value": values})
+    values: dict[str, object] = {
+        "epochs-num": num_epochs,
+        "batch-size": batch_size,
+        "test-slices-num": num_slices_test,
+        "encoder-best": encoder_names[encoder_mean.argmax()].replace("_", ""),
+        "encoder-worst": encoder_names[encoder_mean.argmin()].replace("_", ""),
+    }
+    for weights, mean in zip(encoders_weights, encoder_weights_mean, strict=True):
+        values[f"{weights}-mean"] = mean
+        for experiment, name in zip(experiments, experiment_names, strict=True):
+            dice = metrics_df[str(weights), experiment, "Dice"]
+            best_architecture, best_encoder = cast("tuple[str, str]", dice.idxmax())
+            values[f"{name}-{weights}-mean"] = dice.loc["Global", "Mean"]
+            values[f"{name}-{weights}-max"] = dice.max()
+            values[f"{name}-architecture-{weights}-index-max"] = best_architecture
+            values[f"{name}-encoder-{weights}-index-max"] = best_encoder
+            for architecture_name in architecture_names:
+                values[f"{name}-{architecture_name}-{weights}-mean"] = dice.loc[
+                    architecture_name, "Mean"
+                ]
+    keys_values_df = pd.DataFrame(values.items(), columns=["key", "value"])
     keys_values_df.to_csv(RUNTIME_DIR / "keys-values.csv")
     compile_pdf(_RESOURCE_PATH, RUNTIME_DIR)
 
